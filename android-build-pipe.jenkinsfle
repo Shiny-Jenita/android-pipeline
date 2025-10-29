@@ -1,0 +1,293 @@
+pipeline {
+  agent {
+    kubernetes {
+      label 'android-build-agent'
+      defaultContainer 'android'
+      yaml """
+apiVersion: v1
+kind: Pod
+spec:
+  containers:
+    - name: android
+      image: reactnativecommunity/react-native-android:latest
+      command: ['cat']
+      tty: true
+      resources:
+        requests:
+          cpu: "4000m"
+          memory: "8Gi"
+        limits:
+          cpu: "6000m"
+          memory: "16Gi"
+    - name: awscli
+      image: amazon/aws-cli:latest
+      command: ['cat']
+      tty: true
+"""
+
+    }
+  }
+
+  parameters {
+    choice(name: 'SCHEME', choices: ['Dev', 'Staging', 'App'], description: 'Xcode scheme name')
+    choice(name: 'ENVIRONMENT', choices: ['dev', 'stg', 'prod'], description: 'Deployment environment')
+    string(name: 'CLIENT', defaultValue: 'luckbox', description: 'Client identifier')
+    string(name: 'AWS_REGION', defaultValue: 'us-east-2', description: 'AWS region for secrets lookup')
+  }
+
+  environment {
+    GRADLE_OPTS = "-Xmx4g -Dorg.gradle.daemon=false -Dorg.gradle.jvmargs='-Xmx4g -XX:+HeapDumpOnOutOfMemoryError'"
+    CLIENT = "${params.CLIENT}"
+    ENVIRONMENT = "${params.ENVIRONMENT}"
+    AWS_PAGER = ""
+  }
+
+  stages {
+
+    stage('Pre-clean Workspace') {
+      steps {
+        container('android') {
+          sh '''
+            echo "Cleaning old workspace..."
+            rm -rf * .[^.]* || true
+          '''
+        }
+      }
+    }
+
+    stage('Checkout Code') {
+      steps {
+        container('android') {
+          checkout([
+            $class: 'GitSCM',
+            branches: [[name: "*/${params.ENVIRONMENT}"]],
+            userRemoteConfigs: [[
+              url: 'https://github.com/rebetapp/trivelta-mobile-frontend.git',
+              credentialsId: 'github-creds'
+            ]]
+          ])
+          echo "Repository checked out successfully."
+        }
+      }
+    }
+
+    stage('Install Dependencies & Configure Client') {
+      steps {
+        container('android') {
+          sh '''
+            apt-get update -y
+            apt-get install -y imagemagick
+            yarn install --frozen-lockfile
+
+            case "$CLIENT" in
+              betcorrect) client_choice=1 ;;
+              luckbox) client_choice=2 ;;
+              snoopdog) client_choice=3 ;;
+              test) client_choice=4 ;;
+              *) client_choice=2 ;;
+            esac
+
+            case "$ENVIRONMENT" in
+              dev) env_choice=1 ;;
+              stg) env_choice=2 ;;
+              prod) env_choice=3 ;;
+              *) env_choice=1 ;;
+            esac
+
+            export CLIENT=${CLIENT}
+            export ENVIRONMENT=${ENVIRONMENT}
+
+            ( printf "%s\\n" "$client_choice"; sleep 1; printf "%s\\n" "$env_choice" ) | node scripts/startConfig.js || echo "startConfig.js returned non-zero exit"
+          '''
+        }
+      }
+    }
+
+    stage('Build Android APK') {
+      steps {
+        container('android') {
+          sh '''
+            echo "Building APK..."
+            cd android
+            ./gradlew clean --refresh-dependencies
+
+            case "$ENVIRONMENT" in
+              dev) gradleTask="assembleDevRelease" ;;
+              stg) gradleTask="assembleStagingRelease" ;;
+              prod) gradleTask="assembleProdRelease" ;;
+              *) gradleTask="assembleDevRelease" ;;
+            esac
+
+            ./gradlew $gradleTask --no-daemon --parallel --stacktrace --refresh-dependencies --info
+
+          echo " Build completed for environment: $ENVIRONMENT"
+          '''
+        }
+      }
+    }
+
+    stage('Archive APK') {
+      steps {
+        container('android') {
+          sh '''
+            mkdir -p output_apk
+            find android/app/build/outputs/apk -name "*.apk" -exec cp {} output_apk/ \\;
+          '''
+        }
+        archiveArtifacts artifacts: 'output_apk/*.apk', fingerprint: true
+      }
+    }
+
+    stage('Discover ACTIVE Secrets and Validate Accounts') {
+      steps {
+        container('awscli') {
+          withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'shared-noprod-account-creds']]) {
+            script {
+              echo "Discovering secrets for ENVIRONMENT=${params.ENVIRONMENT} in ${params.AWS_REGION}"
+
+              def allNamesJson = sh(returnStdout: true, script: """
+                aws secretsmanager list-secrets \
+                  --region us-east-2 \
+                  --query "SecretList[].Name" \
+                  --output json
+              """).trim()
+
+              def allNames = readJSON(text: allNamesJson) ?: []
+              def names = allNames.findAll { n -> n && n.contains("/client/${params.ENVIRONMENT}/") }
+
+              if (!names || names.isEmpty()) {
+                error("No matching secrets found for /client/${params.ENVIRONMENT}/")
+              }
+
+              def active = []
+              for (name in names) {
+                def raw = sh(returnStdout: true, script: """
+                  aws secretsmanager get-secret-value \
+                    --region us-east-2 \
+                    --secret-id '${name}' \
+                    --query SecretString \
+                    --output text
+                """).trim()
+
+                if (!raw || raw == "None") continue
+                def payload = readJSON(text: raw)
+                if ((payload.status ?: '').toString().toUpperCase() == 'ACTIVE') {
+                  def accountName = name.tokenize('/').last()
+                  active << [secret_name: name, account_name: accountName, region: payload.region, account_id: payload.account_id]
+                }
+              }
+
+              if (active.isEmpty()) {
+                error("No ACTIVE secrets found.")
+              }
+
+              def matched = active.findAll { it.account_name.toLowerCase().contains(params.CLIENT.toLowerCase()) }
+
+              if (matched.isEmpty()) {
+                error("No matching accounts found for client '${params.CLIENT}'")
+              }
+
+              echo "Found ${matched.size()} matching ACTIVE account(s):"
+              matched.each { acct ->
+                echo "  ${acct.account_name} (id: ${acct.account_id}, region: ${acct.region})"
+              }
+
+              env.ACTIVE_SECRETS = writeJSON(returnText: true, json: matched)
+              currentBuild.description = "Matched: ${matched.size()}"
+            }
+          }
+        }
+      }
+    }
+
+    stage('Assume Role and Upload to Target Account') {
+      steps {
+        container('awscli') {
+          script {
+            def matched = readJSON(text: env.ACTIVE_SECRETS)
+            def acct = matched[0]
+            def accountId = acct.account_id
+            def region = acct.region
+            def secretName = '/s3/tcm-mobile-builds'
+
+            echo "Assuming role into ${acct.account_name} (${accountId}) using tf-creds-rt"
+            withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'tf-creds-rt']]) {
+
+              def roleArn = "arn:aws:iam::${accountId}:role/AWSControlTowerExecution"
+              echo "Assuming role: ${roleArn}"
+
+              def assumeJson = sh(returnStdout: true, script: """
+                aws sts assume-role \
+                  --role-arn ${roleArn} \
+                  --role-session-name jenkins-upload \
+                  --query 'Credentials' \
+                  --output json \
+                  --region ${params.AWS_REGION}
+              """).trim()
+
+              def creds = readJSON text: assumeJson
+              if (!creds.AccessKeyId) {
+                error("Failed to assume role")
+              }
+
+              echo "Successfully assumed ${roleArn}"
+
+              withEnv([
+                "AWS_ACCESS_KEY_ID=${creds.AccessKeyId}",
+                "AWS_SECRET_ACCESS_KEY=${creds.SecretAccessKey}",
+                "AWS_SESSION_TOKEN=${creds.SessionToken}",
+                "AWS_REGION=${region}"
+              ]) {
+                echo "Fetching secret from target account: ${secretName}"
+                def secretJson = sh(returnStdout: true, script: """
+                  aws secretsmanager get-secret-value \
+                    --region ${region} \
+                    --secret-id '${secretName}' \
+                    --query SecretString \
+                    --output text
+                """).trim()
+                def secret = readJSON text: secretJson
+                def bucketName = secret.name
+
+                if (!bucketName) {
+                  error("No bucket_name field found in secret ${secretName}")
+                }
+
+                // Build date-based path
+                def now = new Date()
+                def year = now.format('yyyy')
+                def month = now.format('MM')
+                def day = now.format('dd')
+                def time = now.format('HHmmss')
+
+                def s3Path = "s3://${bucketName}/android/${year}-${month}-${day}/${time}/"
+
+                echo "Uploading APKs to ${s3Path}"
+                  sh """
+                    aws s3 cp output_apk/ ${s3Path} --recursive --acl private
+                  """
+                  echo "Upload successful for ${acct.account_name}"
+              }
+            }
+          }
+        }
+      }
+    }
+
+    stage('Cleanup Workspace') {
+      steps {
+        container('android') {
+          sh '''
+            echo "Cleaning workspace..."
+            rm -rf * .[^.]* || true
+          '''
+        }
+      }
+    }
+  }
+
+  post {
+    success { echo "Android build and upload completed successfully." }
+    failure { echo "Build or upload failed. Review the logs for details." }
+  }
+}
